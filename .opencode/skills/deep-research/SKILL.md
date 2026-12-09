@@ -5,7 +5,7 @@ license: MIT
 compatibility: Requires network access to the Knowledge Engine service and Python 3.11+ for scripts/research.py. The client reads RESEARCH_BASE_URL and RESEARCH_TOKEN from the environment or a .env file and never prints the token.
 metadata:
   author: amagarzogonzalo
-  version: "1.0"
+  version: "1.1"
   source: https://github.com/amagarzogonzalo/research-orchestration-agents
 ---
 
@@ -33,11 +33,18 @@ wiki maintenance.
    from the current directory.
 4. Never run `cat .env`, `env`, or `printenv`, and never pass the token on the
    command line. The script reads only the two keys and never prints the token.
-5. Run the health check. If it fails, stop and report the error.
+5. Run the health check. If it fails, stop and report the error. The data
+   commands (`run`, `save`, `wiki`, `page`, `status`) first wait up to 90s for
+   liveness, so a Render cold start does not abort them.
 
 ```bash
 python "$SKILL_DIR/scripts/research.py" health --json
 ```
+
+A `503` with an **empty body** is Render's edge while a free instance starts
+or restarts, not the service. `run`/`save` wait it out; manual probes should
+wait too. A `503` whose JSON says `authentication is not configured` is a real
+service misconfiguration.
 
 `/health` is liveness. `/readiness` may report `ok: false` when a provider or
 storage check is down; report the failing checks before starting a long run.
@@ -152,8 +159,15 @@ Stop and report when any of these happens:
 - `RESEARCH_BASE_URL` or `RESEARCH_TOKEN` is missing;
 - `health` fails, or `readiness.ok` is false for a required check;
 - `401` or `403` (bad or expired token);
-- `503` (the service has no auth configured; do not use anonymous in production);
-- `429` with a `Retry-After` longer than 60 seconds, or repeated rate limits;
+- a `503` with an empty body (Render edge: the instance is starting/restarting)
+  that persists past the automatic 90s wait;
+- a `503` whose JSON says `authentication is not configured` (service misconfig);
+- a `429` whose body is HTML containing `Just a moment...` or
+  `cdn-cgi/challenge-platform`: this is a **Cloudflare edge challenge**, not the
+  service rate limiter. Stop and wait several minutes; never loop on it. A
+  custom domain or a different network may avoid it;
+- a JSON `429` with a `Retry-After` longer than 60 seconds, or repeated service
+  rate limits;
 - the run completes with zero sources;
 - verification fails;
 - a `deep` run is requested without approval or caps;

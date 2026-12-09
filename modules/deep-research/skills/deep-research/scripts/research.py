@@ -39,7 +39,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-VERSION = "1.0"
+VERSION = "1.1"
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_API = 3
@@ -51,6 +51,15 @@ DEFAULT_WAIT_SECONDS = 960.0
 DEFAULT_HTTP_TIMEOUT = 120.0
 MAX_RETRY_WAIT = 60.0
 RETRY_ATTEMPTS = 3
+# Render's edge returns 502/503 while a free instance starts or restarts. GETs
+# get a longer window than the ordinary retry budget so a ~60s cold start is
+# survivable; POSTs are never retried blindly (a 503 after acceptance is
+# ambiguous).
+UNAVAILABLE_ATTEMPTS = 4
+UNAVAILABLE_BACKOFF = (5.0, 15.0, 30.0)
+WAKE_TIMEOUT_SECONDS = 90.0
+WAKE_POLL_SECONDS = 5.0
+EDGE_CHALLENGE_MARKERS = ("just a moment", "cdn-cgi/challenge-platform", "cf-mitigated")
 
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -448,6 +457,31 @@ def _parse_retry_after(headers: Mapping[str, str]) -> float | None:
         return None
 
 
+def _is_edge_challenge(status: int, headers: Mapping[str, str], body: bytes) -> bool:
+    """Detect a Cloudflare managed challenge returned instead of the service.
+
+    A challenge is an HTML page (``Just a moment...``) served by the edge, not
+    the service's JSON rate limiter. Retrying it makes the challenge worse.
+
+    Args:
+        status: Response status code.
+        headers: Response headers.
+        body: Raw response body.
+
+    Returns:
+        bool: True when the response is an edge challenge.
+    """
+    if status not in {403, 429, 503}:
+        return False
+    if any(key.lower() == "cf-mitigated" for key in headers):
+        return True
+    content_type = next((value for key, value in headers.items() if key.lower() == "content-type"), "")
+    if "text/html" not in content_type.lower():
+        return False
+    text = body[:8192].decode("utf-8", errors="replace").lower()
+    return any(marker in text for marker in EDGE_CHALLENGE_MARKERS)
+
+
 def default_transport(
     method: str,
     url: str,
@@ -588,11 +622,18 @@ class ApiClient:
             headers["Content-Type"] = "application/json"
         if auth and self.config.token:
             headers["Authorization"] = f"Bearer {self.config.token}"
-        attempts = RETRY_ATTEMPTS if retry else 1
+        attempts = (UNAVAILABLE_ATTEMPTS if method != "POST" else RETRY_ATTEMPTS) if retry else 1
         for attempt in range(1, attempts + 1):
             response = self.transport(method, url, headers, body, self.http_timeout)
             if response.status < 400:
                 return response
+            if _is_edge_challenge(response.status, response.headers, response.body):
+                raise ApiError(
+                    f"{response.status} edge challenge: Cloudflare is challenging this client "
+                    "(bot protection), not the service. Do not loop; wait several minutes before "
+                    "retrying. A custom domain or a different network may avoid it.",
+                    details={"status": response.status, "challenge": True},
+                )
             retryable = response.status in {429, 502, 503, 504}
             if method == "POST":
                 retryable = response.status == 429
@@ -600,7 +641,10 @@ class ApiClient:
                 raise self._error_for(response, method)
             delay = _parse_retry_after(response.headers)
             if delay is None:
-                delay = float(2 ** (attempt - 1))
+                if response.status in {502, 503, 504}:
+                    delay = UNAVAILABLE_BACKOFF[min(attempt - 1, len(UNAVAILABLE_BACKOFF) - 1)]
+                else:
+                    delay = float(2 ** (attempt - 1))
             if delay > self.max_retry_wait:
                 raise ApiError(
                     f"HTTP {response.status} asks for a {delay:.0f}s wait, above the "
@@ -654,8 +698,11 @@ class ApiClient:
         response = self._request("GET", path, auth=auth)
         return response.body.decode("utf-8", errors="replace")
 
-    def health(self) -> dict[str, Any]:
+    def health(self, *, retry: bool = True) -> dict[str, Any]:
         """Read the unauthenticated liveness document.
+
+        Args:
+            retry: Retry transient 5xx responses (disable for a single probe).
 
         Returns:
             dict[str, Any]: Health payload.
@@ -663,10 +710,49 @@ class ApiClient:
         Raises:
             ApiError: When the payload is not an object.
         """
-        payload = self.json_request("GET", "/health", auth=False)
+        payload = self.json_request("GET", "/health", auth=False, retry=retry)
         if not isinstance(payload, dict):
             raise ApiError("service returned an invalid health payload")
         return payload
+
+    def wait_until_ready(
+        self,
+        *,
+        timeout: float = WAKE_TIMEOUT_SECONDS,
+        interval: float = WAKE_POLL_SECONDS,
+    ) -> dict[str, Any]:
+        """Wait for the service to answer ``/health`` (Render cold start).
+
+        Render's free plan returns an empty 503 while an instance starts or
+        restarts. This waits for liveness before a POST so an ambiguous 503
+        does not abort the run. Cloudflare challenges and auth errors are not
+        retried.
+
+        Args:
+            timeout: Maximum seconds to wait.
+            interval: Seconds between probes.
+
+        Returns:
+            dict[str, Any]: The health payload.
+
+        Raises:
+            ApiError: When the service is not ready within ``timeout`` or the
+                edge challenges the request.
+        """
+        deadline = time.monotonic() + timeout
+        last: ApiError | None = None
+        while True:
+            try:
+                return self.health(retry=False)
+            except ApiError as exc:
+                details = exc.details if isinstance(exc.details, dict) else {}
+                if details.get("challenge") or details.get("status") in {401, 403, 404}:
+                    raise
+                last = exc
+            if time.monotonic() >= deadline:
+                suffix = f": last error: {last}" if last is not None else ""
+                raise ApiError(f"service did not become ready within {timeout:.0f}s{suffix}")
+            self.sleeper(interval)
 
     def readiness(self) -> dict[str, Any]:
         """Read the unauthenticated readiness document.
@@ -1460,6 +1546,7 @@ def cmd_wiki(args: argparse.Namespace) -> int:
     if not 1 <= args.limit <= 20:
         raise UsageError("--limit must be between 1 and 20")
     client = build_client(args)
+    client.wait_until_ready()
     payload = client.wiki_query(query, args.limit)
     hits = payload.get("hits")
     if not isinstance(hits, list):
@@ -1493,6 +1580,7 @@ def cmd_page(args: argparse.Namespace) -> int:
     if not slug:
         raise UsageError("--slug must not be blank")
     client = build_client(args)
+    client.wait_until_ready()
     markdown = client.wiki_page(slug)
     if args.json:
         emit_json({"ok": True, "slug": slug, "markdown": markdown})
@@ -1511,6 +1599,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         int: Process exit code.
     """
     client = build_client(args)
+    client.wait_until_ready()
     job = client.job(args.task_id)
     if args.json:
         emit_json({"ok": True, "job": job})
@@ -1558,6 +1647,7 @@ def cmd_run(args: argparse.Namespace) -> int:
 
     client = build_client(args)
     try:
+        client.wait_until_ready()
         task_id = client.submit(query, args.workflow, thread_id, settings)
     except ApiError as exc:
         details = exc.details if isinstance(exc.details, dict) else {}
@@ -1644,6 +1734,7 @@ def cmd_save(args: argparse.Namespace) -> int:
     if args.wait_timeout <= 0:
         raise UsageError("--wait-timeout must be positive")
     client = build_client(args)
+    client.wait_until_ready()
     job = client.job(args.task_id)
     if job.get("status") != "done":
         job = wait_for_job(
